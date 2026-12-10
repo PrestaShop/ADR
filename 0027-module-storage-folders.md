@@ -147,4 +147,4 @@ On a core that provides the services below, modules must not build these paths t
 
 1. **Name of the services and of the storage interface**, to align with ADR 0026 if it is accepted first: its storage names (`modules_cache`, `modules_private`, `modules_public`), and its storage interface, which the module storages could expose directly instead of a dedicated one.
 
-   Answered by [0026](0026-pluggable-file-storage.md), section 4: the module storages are its `modules_private` and `modules_public` storages scoped to `<module>/`, exposed as its `StorageInterface` (`fileExists()` and `listFiles()` instead of `exists()` and `listContents()`). The cache keeps a path and has no storage.
+   Answered by [0026](0026-pluggable-file-storage.md), section 4: the module storages are its `modules_private` and `modules_public` storages scoped to `<module>/`, exposed through its `StorageInterface` and `PublicStorageInterface` (`fileExists()` and `listFiles()` instead of `exists()` and `listContents()`). The cache keeps a path and has no storage.

@@ -21,13 +21,13 @@ Consequences of the current situation:
 - **Code that touches files is hard to test**: direct calls to `file_put_contents` cannot be mocked, so tests either hit the disk or the code stays untested.
 - **0027 depends on it.** It gives modules a private and a public storage through `ModuleStorageProviderInterface`, implemented on the local disk until the storages of this ADR exist.
 
-The idea was raised in discussion #41141, prototyped in PrestaShop#41140 and implemented in [PrestaShop#43255](https://github.com/PrestaShop/PrestaShop/pull/43255), which waits for an ADR. When 0027 was accepted, the Committers Monthly of November 2026 agreed that its module storages are to be backed by the named storages of this ADR.
+The idea was raised in discussion #41141 and prototyped in PrestaShop#41140. [PrestaShop#43255](https://github.com/PrestaShop/PrestaShop/pull/43255) implements the previous version of this proposal (`league/flysystem-bundle`, a `default` storage, the storages declared a second time for the front office), which this version rejects: it has to be reworked to follow this ADR. When 0027 was accepted, the Committers Monthly of November 2026 agreed that its module storages are to be backed by the named storages of this ADR.
 
 ## Decision
 
 ### 1. The core exposes its own storage contract
 
-A small interface in `PrestaShop\PrestaShop\Core\Storage`:
+Two small interfaces in `PrestaShop\PrestaShop\Core\Storage`:
 
 ```php
 interface StorageInterface
@@ -43,20 +43,25 @@ interface StorageInterface
     public function deleteDirectory(string $path): void;
     public function copy(string $source, string $destination): void;
     public function move(string $source, string $destination): void;
-    public function listFiles(string $path, bool $recursive = false): array;
+    public function listFiles(string $path, bool $recursive = false): iterable;
     public function fileSize(string $path): int;
     public function mimeType(string $path): string;
     public function lastModified(string $path): int;
-    public function publicUrl(string $path): string;
+}
+
+interface PublicStorageInterface extends StorageInterface
+{
+    public function publicUrl(string $path, ?int $shopId = null): string;
 }
 ```
 
 Rules:
 
 - **Paths are relative to the storage root** and always use `/`, whatever the backend is. A path leaving the root (`../`) is refused.
-- **No type of the underlying library appears in the signatures**, and the library's exceptions are wrapped in exceptions of `Core\Storage\Exception`. The implementation can therefore be replaced without a BC break for the callers.
+- **No type of the underlying library appears in the signatures**, and the library's exceptions are wrapped in exceptions of `Core\Storage\Exception`. The implementation can therefore be replaced without a BC break for the callers. Integrators are the exception: the backend is configured with Flysystem services (section 7), so replacing the library would break their `storage.yml`, not the code calling the storages.
 - **Streams are part of the contract**, so that large files (virtual products, exports) are never fully loaded in memory.
-- **The interface is used by modules, not implemented by them.** A shop or a module reaching another backend provides a Flysystem adapter (section 4), never its own `StorageInterface`. Implementing it outside the core is not supported, so the core may add a method to it in a minor version; the interface says so in its docblock. Without this rule, the contract could never grow without breaking the promise of 0017.
+- **A storage is public or private by its type.** Only the public storages implement `PublicStorageInterface`; a file in a private storage is served by a controller checking permissions (0027, section 2), so a call to `publicUrl()` on it is a type error, not a runtime failure.
+- **The interfaces are used by modules, not implemented by them.** A shop or a module reaching another backend provides a Flysystem adapter (section 5), never its own `StorageInterface`. Implementing them outside the core is not supported, so the core may add a method to them in a minor version; the interfaces say so in their docblock. Without this rule, the contract could never grow without breaking the promise of 0017.
 
 Behavior, identical on every backend:
 
@@ -67,35 +72,34 @@ Behavior, identical on every backend:
 | `copy()` or `move()` to an existing destination | The destination is replaced |
 | `delete()` on a missing file, `deleteDirectory()` on a missing directory | Nothing: deleting is idempotent |
 | `createDirectory()` on a backend without real directories (object storage) | Nothing, and `directoryExists()` is true as soon as the directory holds a file |
-| `listFiles()` | The paths of the files only, relative to the storage root, in no guaranteed order |
-| `publicUrl()` on a private storage | `StorageException` (see below) |
+| `listFiles()` | The paths of the files only, relative to the storage root, in no guaranteed order, read lazily so that a bucket holding many objects is never listed in memory at once |
 | Any other failure (permissions, network, quota) | `StorageOperationException` |
 
 Both exceptions extend `StorageException`, so a caller can catch every storage failure at once.
 
-**`publicUrl()` only works on a public storage.** It returns the URL the file is served at:
+**`publicUrl()` returns the URL the file is served at:**
 
-- On the local disk, the core builds it from the shop in `ShopContext` (ADR 0024), with its domain, its physical URI and the media servers (`PS_MEDIA_SERVER_*`), as the image URLs are built today; never from a URL fixed in the configuration, so multistore keeps working. Without a single shop in context (CLI, back office in "all shops" context), it uses the default shop; code generating URLs for a given shop, such as a multistore feed, sets the shop context first, as it already has to with `Link`.
+- On the local disk, the core builds it from a shop, with its domain, its physical URI and the media servers (`PS_MEDIA_SERVER_*`), as the image URLs are built today; never from a URL fixed in the configuration, so multistore keeps working.
+- The shop is the one passed as `$shopId`. Without it, the shop of `ShopContext` (ADR 0024), or the default shop when there is no single shop in context (CLI, back office in "all shops" context). Code generating URLs for a given shop, such as a multistore feed, passes the shop instead of changing the context, as 0024 prefers parameters to global state.
 - On another backend, it is the public URL of the bucket or of the CDN in front of it, from the adapter's configuration.
-- On a private storage, it throws: such a file is served by a controller checking permissions (0027, section 2).
 
 ### 2. Storages are named, one per location
 
 Rather than a single storage for the whole project, the core declares one storage per location:
 
-| Name | Root on the local disk | Public | Used by |
+| Name | Root on the local disk | Interface | Used by |
 |---|---|---|---|
-| `images` | `img/` (`_PS_IMG_DIR_`) | Yes | Core: images uploaded or generated for entities |
-| `uploads` | `upload/` (`_PS_UPLOAD_DIR_`) | No | Core: product customizations |
-| `downloads` | `download/` (`_PS_DOWNLOAD_DIR_`) | No | Core: virtual products, attachments |
-| `modules_private` | `var/modules/` | No | Modules, through `ModuleStorageProviderInterface` |
-| `modules_public` | `files/modules/` | Yes | Modules, through `ModuleStorageProviderInterface` |
+| `images` | `img/` (`_PS_IMG_DIR_`) | `PublicStorageInterface` | Core: images uploaded or generated for entities |
+| `uploads` | `upload/` (`_PS_UPLOAD_DIR_`) | `StorageInterface` | Core: product customizations |
+| `downloads` | `download/` (`_PS_DOWNLOAD_DIR_`) | `StorageInterface` | Core: virtual products, attachments |
+| `modules_private` | `var/modules/` | `StorageInterface` | Modules, through `ModuleStorageProviderInterface` |
+| `modules_public` | `files/modules/` | `PublicStorageInterface` | Modules, through `ModuleStorageProviderInterface` |
 
 A shop can then move its product images to object storage while keeping everything else local, which is the realistic migration path.
 
-**`images` only covers the data of `img/`**, the folders written at runtime: entity images and their thumbnails (`p/`, `c/`, `m/`, `su/`, `st/`, `e/`, `co/`, `l/`, ...) and the shop logos. `img/` also holds two things the storage does not:
+**`images` only covers the data of `img/`**, the folders written at runtime: entity images and their thumbnails (`p/`, `c/`, `m/`, `su/`, `st/`, `e/`, `co/`, `l/`, `s/`, `os/`, `pr/`, `genders/`), the images inserted in CMS pages (`cms/`) and the shop logos. A few default files shipped with the release live in that data part (`logo.png`, `l/none.jpg`, `s/2.jpg`, `pr/default.jpg`, `genders/Unknown.jpg`, ...): a new backend is seeded with them by the copy command of section 7. `img/` also holds two things the storage does not:
 
-- **Assets shipped with the release** (`img/admin/`, `img/jquery-ui/`, `img/flags/`, `loader.gif`, ...). They are referenced by direct URL, ship with the code like `modules/` and `themes/`, and stay on the local disk of each node.
+- **Assets shipped with the release** (`img/admin/`, `img/jquery-ui/`, `img/flags/`, `img/t/`, `loader.gif`, ...). They are referenced by direct URL, ship with the code like `modules/` and `themes/`, and stay on the local disk of each node.
 - **Temporary files** (`img/tmp/`), which are a cache: the code using them keeps a local path, and they move to `var/cache/` when their area is migrated.
 
 What has no storage, on purpose:
@@ -106,11 +110,12 @@ What has no storage, on purpose:
 
 ### 3. Storages are injected by name, and resolved by a registry when the name is dynamic
 
-Each storage is a service, `prestashop.storage.<name>`: they are several instances of the same class, so they cannot be named after their FQCN as ADR 0019 recommends. To keep autowiring, the core registers a **named autowiring alias** for each core storage, so a service gets one by the name of its argument:
+Each storage is a service, `prestashop.storage.<name>`: they are several instances of the same class, so they cannot be named after their FQCN as ADR 0019 recommends. To keep autowiring, the core registers a **named autowiring alias** for each core storage, on the interface of the table above, so a service gets one by the name and the type of its argument:
 
 ```php
 public function __construct(
-    private readonly StorageInterface $imagesStorage,
+    private readonly PublicStorageInterface $imagesStorage,
+    private readonly StorageInterface $downloadsStorage,
 ) {
 }
 ```
@@ -134,7 +139,7 @@ Storages are collected through the `prestashop.storage` tag (attribute `storage_
 
 This answers the open question of 0027:
 
-- `ModuleStorageProviderInterface` returns `StorageInterface` instances, not a dedicated interface: the private storage of a module is `modules_private` scoped to `<module>/`, its public storage is `modules_public` scoped to `<module>/`. A module cannot reach another module's folder from its own storages.
+- `ModuleStorageProviderInterface` returns the interfaces of this ADR, not a dedicated one: the private storage of a module is `modules_private` scoped to `<module>/`, its public storage is `modules_public` scoped to `<module>/`, a `PublicStorageInterface`. A module cannot reach another module's folder from its own storages.
 - The method names of this ADR apply (`fileExists()`, `listFiles()`), replacing the provisional names of 0027 (`exists()`, `listContents()`). Nothing has shipped with those names.
 - The private storage adds the `localPath()` escape hatch defined in 0027, through a `ModulePrivateStorageInterface` extending `StorageInterface`. It is the only method that does not carry over to another backend.
 - Modules do not write to the core storages (`images`, `uploads`, `downloads`), as 0027 already reserves those directories to the core.
@@ -152,7 +157,7 @@ This answers the open question of 0027:
 
 Each storage uses the local adapter, rooted at the directory it uses today, resolved from the existing constants through container parameters (`prestashop.img_dir`, `prestashop.upload_dir`, `prestashop.download_dir`), so shops that override those constants keep working. Files and directories keep the 0644 / 0755 permissions PrestaShop has always used, rather than Flysystem's stricter defaults.
 
-Introducing the layer is therefore not a behavior change, and the `_PS_*_DIR_` constants are **not** deprecated by this ADR.
+Introducing the layer is therefore not a behavior change. The `_PS_*_DIR_` constants are not deprecated when the layer lands, only when their storage can be moved (section 8).
 
 ### 7. A shop configures its backend in one project file
 
@@ -163,6 +168,7 @@ The backend of a storage is an infrastructure decision, so it does not depend on
 - The file is git-ignored and shipped as `storage.yml.dist`, with commented S3 and SFTP examples, following the `parameters.yml.dist` pattern. The upgrade tool must keep it, as it keeps `parameters.php`.
 - **Credentials come from environment variables**, read with `%env()%` in that file, never from the repository or the database.
 - **The containers are compiled and cached**: a change in `storage.yml` takes effect after a cache clear, as any change in the service configuration.
+- **Files are moved with a command**, `prestashop:storage:copy <storage> <target filesystem service>`, which copies a storage to the new backend before `storage.yml` points to it. It is how an existing shop moves its images to a bucket, and how a new backend gets the default files shipped in the data part of `img/`.
 
 A module can still redefine a filesystem service, as with any service, but it is not the documented way: disabling the module would silently move the shop back to the local disk.
 
@@ -172,16 +178,32 @@ The abstraction lands first, with no consumer, so that it can be reviewed on its
 
 1. `ModuleStorageProviderInterface` of 0027, on `modules_private` and `modules_public`.
 2. Entity image uploaders (category, manufacturer, supplier, employee, profile).
-3. Attachments and virtual product downloads.
-4. Product images, last, because thumbnail generation with GD/Imagick needs a real local file: the flow becomes read from the storage into a local temporary file, process, write back, clean up.
-5. URL generation: `publicUrl()` where the shop's base URL and a path are concatenated today.
+3. Attachments, virtual product downloads and product customization uploads.
 
-Each migration PR carries its own tests, and documents the behavior it changes. On the local disk, the storage does exactly what the native calls did, so areas 1 to 3 are plain refactoring, with no feature flag: keeping both code paths would double the maintenance and the tests for no behavior change. **A `storage` feature flag guards areas 4 and 5 only**, where the behavior does change (temporary local copies, URLs).
+The abstraction and areas 1 to 3 are carried by Mintfull Agency, on `develop` (9.3.x), one pull request per area. Each migration PR carries its own tests. On the local disk, the storage does exactly what the native calls did, so these areas are plain refactoring, with no feature flag: keeping both code paths would double the maintenance and the tests for no behavior change.
+
+**Product images and URL generation are not decided by this ADR.** They are the reason for the whole effort, and the place where the abstraction is most at risk:
+
+- thumbnail generation with GD or Imagick needs a real local file (read from the storage into a temporary file, process, write back, clean up);
+- the front office checks the existence of each image (see the open questions), and these checks have to be measured, on the local disk too, before they go through the storage;
+- the friendly image URLs only work on the local disk (see the consequences);
+- `publicUrl()` replaces the places where the shop's base URL and a path are concatenated today.
+
+They will be settled by an amendment of this ADR once areas 1 to 3 have shown the contract on real code, as ADR 0023 was amended after its first implementations. The amendment also decides whether they go behind a feature flag, since they change behavior.
+
+**When a storage can be moved.** A storage is declared movable to another backend once every core consumer of its directory goes through it. From that point:
+
+- a PHPStan rule of the core forbids the matching `_PS_*_DIR_` constant in the migrated code, so that native calls do not come back;
+- the constant is deprecated in the next minor version, which tells modules to switch to the storage, and removed in a major version following 0017;
+- the documentation lists the storage as movable.
+
+`modules_private` and `modules_public` are movable as soon as area 1 lands, since 0027 already forbids modules to reach these directories without the core. `downloads` and `uploads` follow area 3; `images` waits for the amendment.
 
 **Legacy code reaches the storages through the container it already uses.** Code in `classes/` has no dependency injection, and already resolves services through `PrestaShop\PrestaShop\Adapter\ContainerFinder` in many places (`Cart`, `Carrier`, `CartRule`, `ObjectModel`, ...). It does the same for the storages; no static accessor is added, as it would be a second global entry point to the container.
 
 ## Options considered and rejected
 
+- **`publicUrl()` on `StorageInterface`, throwing on a private storage** (previous version of this proposal). The mistake would only show at runtime, while a separate interface makes it a type error, as `localPath()` already does for the module private storage.
 - **Writing directly against Flysystem's `FilesystemOperator`**, with no interface of our own. It saves a wrapper, but every caller would depend on the library's types and exceptions, and replacing it, or moving to its next major, would be a BC break for modules.
 - **Letting modules implement `StorageInterface`.** Any method added later would break them, while a Flysystem adapter already covers every backend.
 - **A single storage for the whole project**, or a `default` storage rooted at the project root (proof of concept and previous version of this proposal). A shop could not move its images without moving everything, and code could keep writing anywhere, including the read-only `modules/` of 0027.
@@ -201,12 +223,13 @@ Each migration PR carries its own tests, and documents the behavior it changes. 
 - PrestaShop becomes able to run several instances against shared object storage, with no file system mounted between them, for the directories that have a storage.
 - The module storages of 0027 can move to another backend with no change in the modules, except where they use `localPath()`.
 - Code handling files becomes unit-testable with the in-memory adapter.
-- A shop can serve its images and the public files of its modules from a bucket or a CDN through `publicUrl()`.
-- **Friendly image URLs do not follow the images to another backend.** Product and category images are served through rewrite rules generated by `Tools::generateHtaccess()` towards `img/p/` and `img/c/`, which only work on the local disk. With `images` on a bucket, `Link` returns `publicUrl()` instead, unless the CDN in front of the bucket rewrites the same URLs. This is part of area 5 and of its feature flag.
-- A new optional project file, `app/config/storage.yml`, has to be documented, kept out of the repository and preserved by the upgrade tool.
+- A shop can serve the public files of its modules from a bucket or a CDN through `publicUrl()`, and its images once the amendment on product images lands.
+- **Friendly image URLs do not follow the images to another backend.** Product and category images are served through rewrite rules generated by `Tools::generateHtaccess()` towards `img/p/` and `img/c/`, which only work on the local disk. With `images` on a bucket, `Link` would return `publicUrl()` instead, unless the CDN in front of the bucket rewrites the same URLs. This is left to the amendment on product images and URLs.
+- A new optional project file, `app/config/storage.yml`, has to be documented, kept out of the repository and preserved by the upgrade tool. It is written with Flysystem services, so a future change of library would be a breaking change for the shops using it.
 - Modules and custom code that keep using `_PS_*_DIR_` and native calls will not see files stored in another backend. Until the core consumers are migrated and the practice is documented, mixed setups are possible; this is the main risk of the whole effort.
 - Object storage has no atomic rename, no real directories and a per-call latency. Code written against the storage must stop assuming otherwise, which is precisely what the migration PRs have to review area by area.
 
 ## Open questions
 
-1. **Existence checks in the front office.** It calls `file_exists()` per image, which becomes a network round trip per call against object storage. Caching the result or assuming existence is a behavior change, to be settled with the product images migration.
+1. **Existence checks in the front office.** It calls `file_exists()` per image, which becomes a network round trip per call against object storage. Caching the result or assuming existence is a behavior change, to be settled by the amendment on product images.
+2. **Temporary or signed URLs for `downloads`.** Streaming a large virtual product through PHP from a bucket is costly; a signed URL served by the bucket would avoid it. The interface may grow in a minor version (section 1), so this can be added when a backend needs it.
