@@ -21,6 +21,35 @@ Consequences of the current situation:
 - **Code that touches files is hard to test**: direct calls to `file_put_contents` cannot be mocked, so tests either hit the disk or the code stays untested.
 - **0027 depends on it.** It gives modules a private and a public storage through `ModuleStorageProviderInterface`, implemented on the local disk until the storages of this ADR exist.
 
+### What object storage brings
+
+Flysystem has official adapters for the main object storages [5]:
+
+| Adapter | Package | Backends |
+|---|---|---|
+| AWS S3 / AsyncAws S3 | `league/flysystem-aws-s3-v3`, `league/flysystem-async-aws-s3` | Amazon S3, and every provider speaking the S3 API through the custom endpoint of the client: Cloudflare R2, OVHcloud, Scaleway, DigitalOcean Spaces, Backblaze B2, MinIO on premises, ... |
+| Google Cloud Storage | `league/flysystem-google-cloud-storage` | Google Cloud Storage |
+| Azure Blob Storage | `league/flysystem-azure-blob-storage` | Azure Blob Storage |
+
+All four support public URLs and temporary (signed) URLs, which `publicUrl()` and the open question on `downloads` rely on [6]. The SFTP and WebDAV adapters also exist, for a shop sharing its files with another server rather than an object storage. For a shop, object storage brings:
+
+- **Horizontal scaling without a shared file system.** Every application instance reads and writes the same bucket, so instances can be added or replaced (autoscaling, Kubernetes, blue-green deployments) without NFS or `s3fs`, and a node holds nothing that would be lost with it.
+- **Durability the local disk does not offer.** Amazon S3 Standard and Cloudflare R2 are both designed for 99.999999999% (eleven nines) annual durability, by storing each object across several devices and, for S3, at least three availability zones [1][2]. A local disk depends on the backups of the host.
+- **Storage that grows with the catalog.** A bucket is billed per GB stored, with no volume to resize when the product images grow; the application servers keep a small disk holding the code only.
+- **Media served off the application servers.** Images and public module files can be served by the bucket or by a CDN in front of it, which takes this traffic off PHP and the web server of the shop.
+- **Lower traffic costs, depending on the provider.** At list prices (December 2026, US regions), S3 Standard costs $0.023 per GB-month and $0.09 per GB sent to the internet beyond 100 GB per month [3]; R2 costs $0.015 per GB-month and does not bill egress at all [4]. For 50 GB of images serving 1 TB per month straight from the bucket, that is about $82 per month on S3 and under $1 on R2, before request fees and without a CDN.
+
+These figures are the providers' design targets and public prices, not guarantees: the contractual availability of both is 99.9% [1][2], and prices change.
+
+[1]: https://aws.amazon.com/s3/storage-classes/
+[2]: https://developers.cloudflare.com/r2/reference/durability/
+[3]: https://aws.amazon.com/s3/pricing/
+[4]: https://developers.cloudflare.com/r2/pricing/
+[5]: https://flysystem.thephpleague.com/docs/
+[6]: https://flysystem.thephpleague.com/docs/usage/temporary-urls/
+
+### Background
+
 The idea was raised in discussion #41141 and prototyped in PrestaShop#41140. [PrestaShop#43255](https://github.com/PrestaShop/PrestaShop/pull/43255) implements the previous version of this proposal (`league/flysystem-bundle`, a `default` storage, the storages declared a second time for the front office), which this version rejects: it has to be reworked to follow this ADR. When 0027 was accepted, the Committers Monthly of November 2026 agreed that its module storages are to be backed by the named storages of this ADR.
 
 ## Decision
@@ -232,4 +261,4 @@ They will be settled by an amendment of this ADR once areas 1 to 3 have shown th
 ## Open questions
 
 1. **Existence checks in the front office.** It calls `file_exists()` per image, which becomes a network round trip per call against object storage. Caching the result or assuming existence is a behavior change, to be settled by the amendment on product images.
-2. **Temporary or signed URLs for `downloads`.** Streaming a large virtual product through PHP from a bucket is costly; a signed URL served by the bucket would avoid it. The interface may grow in a minor version (section 1), so this can be added when a backend needs it.
+2. **Temporary or signed URLs for `downloads`.** Streaming a large virtual product through PHP from a bucket is costly; a signed URL served by the bucket would avoid it. Flysystem already provides `temporaryUrl()` on its object storage adapters, and the interface may grow in a minor version (section 1), so this can be added when a backend needs it.
