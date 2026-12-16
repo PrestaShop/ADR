@@ -12,7 +12,7 @@ Related to [0024 - Refactoring of PrestaShop context](0024-context-refacto.md): 
 
 ## Context
 
-Merchants increasingly manage their shop from an AI assistant (Claude, ChatGPT, Mistral...) connected through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP). An MCP server installed on the shop publishes **tools**, which the assistant calls on behalf of the merchant: search products, update a price, read an order, reply to a customer thread...
+Merchants increasingly manage their shop from an AI assistant connected through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP). An MCP server installed on the shop publishes **tools**, which the assistant calls on behalf of the merchant: search products, update a price, read an order, reply to a customer thread...
 
 Several MCP servers exist for PrestaShop: `ps_mcp_server`, the MCP server module of PrestaShop SA, and community servers, also distributed as modules. More may come. Each of them lets other modules publish tools in its own way: its own attributes, its own hooks, its own right identifiers.
 

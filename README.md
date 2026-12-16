@@ -47,6 +47,7 @@ To learn more about ADRs, read [this article][adr].
 | 0024   | 2023-10-27 | -                    | [Refactoring of PrestaShop context][0024]                                         | ✅ Accepted       |
 | 0025   | 2023-10-27 | [Pull Request][0025] | [Doctrine entities migration][0025]                                               | 💬 In discussion |
 | 0027   | 2026-11-13 | [Pull Request][0027] | [Module storage folders][0027]                                                    | ✅ Accepted       |
+| 0028   | 2026-12-16 | [Pull Request][0028] | [MCP tools in modules][0028]                                                      | 💬 In discussion |
 
 [adr]: http://thinkrelevance.com/blog/2011/11/15/documenting-architecture-decisions
 [adr-tools]: https://github.com/npryce/adr-tools/
@@ -75,3 +76,4 @@ To learn more about ADRs, read [this article][adr].
 [0024]: https://github.com/PrestaShop/ADR/pull/36
 [0025]: https://github.com/PrestaShop/ADR/pull/37
 [0027]: 0027-module-storage-folders.md
+[0028]: https://github.com/PrestaShop/ADR/pull/51
