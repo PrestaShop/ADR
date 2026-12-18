@@ -8,7 +8,7 @@ Accepted
 
 Supersedes [0022 - Module storage folders](https://github.com/PrestaShop/ADR/pull/34) (2023-05-30), abandoned, and takes over the review comments left on it.
 
-Related to [0026 - Pluggable file storage](https://github.com/PrestaShop/ADR/pull/46): this ADR defines *where* a module's files live and who owns each location; 0026 defines *through which abstraction* they are read and written. Each location below is meant to become a named storage of 0026 once it is accepted, without changing the rules of this ADR.
+Related to [0026 - Pluggable file storage](0026-pluggable-file-storage.md): this ADR defines *where* a module's files live and who owns each location; 0026 defines *through which abstraction* they are read and written. Each location below is meant to become a named storage of 0026 once it is accepted, without changing the rules of this ADR.
 
 ## Context
 
@@ -92,6 +92,8 @@ Since this directory is writable by PHP and served by the web server, the core e
 On a core that provides the services below, modules must not build these paths themselves from `_PS_ROOT_DIR_`, nor write their private and public data with `file_put_contents()` and the other PHP file functions: the day a shop keeps these files elsewhere (a shared disk, a bucket, through ADR 0026), every module would have to be rewritten. On older cores, the locations still apply as conventions (see section 5).
 
 - **Private and public data are written through the core.** The core exposes a service, `PrestaShop\PrestaShop\Core\Module\ModuleStorageProviderInterface`, returning for a module name its private storage and its public storage. Each storage offers `write()`, `writeStream()`, `read()`, `readStream()`, `exists()`, `delete()` and `listContents()`, on paths relative to the module's location; the public storage adds `publicUrl()`. They are implemented on the local disk (`var/modules/<module>/`, `files/modules/<module>/`) and are backed by the named storages of 0026 once it is accepted, with no change in the modules.
+
+  *Note: superseded in part by [0026](0026-pluggable-file-storage.md), section 4: the storages are its `StorageInterface` and `PublicStorageInterface`, with `fileExists()` and `listFiles()` instead of `exists()` and `listContents()`.*
 - **`localPath()` for libraries that need a real file.** Some private files can only be handed to a library as a path, such as client certificates and keys for cURL or OpenSSL. The private storage offers `localPath()`, returning the file itself on the local disk, or a copy in the module's cache directory when the storage is remote. It is the only method that does not carry over to another storage, and is documented as such: a module uses it only when the library leaves no other choice.
 - **The cache keeps a path.** Smarty, GD or Imagick need a real directory, and the cache is local to each node by design. The provider returns the module's cache directory, `var/cache/<env>/modules/<module>/`, created on first access; the container parameter `prestashop.module_cache_dir` is available for modules declaring their own services, with the module name appended by the module.
 - **The module organizes its own folders.** Each storage starts at the module's location (`<module>/`), and the module arranges its files there as it needs: by shop, by language, by country, or not at all. A module splitting its data by shop is responsible for not reading one shop's files from another shop's context.
@@ -146,3 +148,5 @@ On a core that provides the services below, modules must not build these paths t
 ## Open questions
 
 1. **Name of the services and of the storage interface**, to align with ADR 0026 if it is accepted first: its storage names (`modules_cache`, `modules_private`, `modules_public`), and its storage interface, which the module storages could expose directly instead of a dedicated one.
+
+   Answered by [0026](0026-pluggable-file-storage.md), section 4: the module storages are its `modules_private` and `modules_public` storages scoped to `<module>/`, exposed through its `StorageInterface` and `PublicStorageInterface` (`fileExists()` and `listFiles()` instead of `exists()` and `listContents()`). The cache keeps a path and has no storage.
