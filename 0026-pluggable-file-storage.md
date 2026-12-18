@@ -6,7 +6,7 @@ Date: 2026-11-24
 
 In discussion
 
-Replaces [PR #46](https://github.com/PrestaShop/ADR/pull/46) by @adrianllopis (2026-10-21), no longer followed up, itself built on the proof of concept of @matthieu-rolland ([discussion #41141](https://github.com/PrestaShop/PrestaShop/discussions/41141), [PrestaShop#41140](https://github.com/PrestaShop/PrestaShop/pull/41140)). This version is reworked after the acceptance of [0027 - Module storage folders](0027-module-storage-folders.md).
+Replaces [PR #46](https://github.com/PrestaShop/ADR/pull/46) by @adrianllopis (2026-10-21), superseded by this version and closed by its author, itself built on the proof of concept of @matthieu-rolland ([discussion #41141](https://github.com/PrestaShop/PrestaShop/discussions/41141), [PrestaShop#41140](https://github.com/PrestaShop/PrestaShop/pull/41140)). This version is reworked after the acceptance of [0027 - Module storage folders](0027-module-storage-folders.md).
 
 0027 defines *where* each kind of file lives and who owns it; this ADR defines *through which abstraction* the core and modules read and write those files, so that the location is no longer necessarily a local disk. It also settles the open question left by 0027 on the module storages.
 
@@ -34,7 +34,7 @@ Flysystem has official adapters for the main object storages [5]:
 All four support public URLs and temporary (signed) URLs, which `publicUrl()` and the open question on `downloads` rely on [6]. The SFTP and WebDAV adapters also exist, for a shop sharing its files with another server rather than an object storage. For a shop, object storage brings:
 
 - **Horizontal scaling without a shared file system.** Every application instance reads and writes the same bucket, so instances can be added or replaced (autoscaling, Kubernetes, blue-green deployments) without NFS or `s3fs`, and a node holds nothing that would be lost with it.
-- **Durability the local disk does not offer.** Amazon S3 Standard and Cloudflare R2 are both designed for 99.999999999% (eleven nines) annual durability, by storing each object across several devices and, for S3, at least three availability zones [1][2]. A local disk depends on the backups of the host.
+- **Durability the local disk does not offer.** Amazon S3 Standard and Cloudflare R2 are both designed for 99.999999999% (eleven nines) annual durability, by storing each object across several devices and, for S3, at least three availability zones [1][2]. This protects against hardware failure, not against a deletion or an overwrite, which the bucket applies just as reliably: backups are still needed (see the consequences).
 - **Storage that grows with the catalog.** A bucket is billed per GB stored, with no volume to resize when the product images grow; the application servers keep a small disk holding the code only.
 - **Media served off the application servers.** Images and public module files can be served by the bucket or by a CDN in front of it, which takes this traffic off PHP and the web server of the shop.
 - **Faster moves to another host.** Moving a shop with a large catalog means copying every image to the new server today, the longest part of the move, which stretches the downtime. With its files in a bucket, the new server is pointed at the same bucket and only the code and the database move. This holds for a shop running a single server too, and applies to each storage once it can be moved (section 8), so to the images once the amendment on product images lands.
@@ -51,7 +51,7 @@ These figures are the providers' design targets and public prices, not guarantee
 
 ### Background
 
-The idea was raised in discussion #41141 and prototyped in PrestaShop#41140. [PrestaShop#43255](https://github.com/PrestaShop/PrestaShop/pull/43255) implements the previous version of this proposal (`league/flysystem-bundle`, a `default` storage, the storages declared a second time for the front office), which this version rejects: it has to be reworked to follow this ADR. When 0027 was accepted, the Committers Monthly of November 2026 agreed that its module storages are to be backed by the named storages of this ADR.
+The idea was raised in discussion #41141 and prototyped in PrestaShop#41140. [PrestaShop#43255](https://github.com/PrestaShop/PrestaShop/pull/43255) implements the previous version of this proposal (`league/flysystem-bundle`, a `default` storage, the storages declared a second time for the front office), which this version rejects: its author reworks it to follow this ADR (section 8). When 0027 was accepted, the Committers Monthly of November 2026 agreed that its module storages are to be backed by the named storages of this ADR.
 
 ## Decision
 
@@ -102,16 +102,30 @@ Behavior, identical on every backend:
 | `copy()` or `move()` to an existing destination | The destination is replaced |
 | `delete()` on a missing file, `deleteDirectory()` on a missing directory | Nothing: deleting is idempotent |
 | `createDirectory()` on a backend without real directories (object storage) | Nothing, and `directoryExists()` is true as soon as the directory holds a file |
+| `mimeType()` | Derived from the extension, from the same table on every backend, never detected from the content |
 | `listFiles()` | The paths of the files only, relative to the storage root, in no guaranteed order, read lazily so that a bucket holding many objects is never listed in memory at once |
 | Any other failure (permissions, network, quota) | `StorageOperationException` |
 
 Both exceptions extend `StorageException`, so a caller can catch every storage failure at once.
+
+**The table is enforced by a contract test suite**, one test per row, run against the local and in-memory adapters and, in the CI, against an S3-compatible server (MinIO in a service container), skipped when it is not available. Adapters differ precisely on these edge cases (directories, MIME types, errors), and Flysystem raises the same `UnableToReadFile` for a missing file and for a permission or network failure, so the wrapper has to tell them apart. The suite lands with the abstraction, and catches a regression brought by a Flysystem update too.
 
 **`publicUrl()` returns the URL the file is served at:**
 
 - On the local disk, the core builds it from a shop, with its domain, its physical URI and the media servers (`PS_MEDIA_SERVER_*`), as the image URLs are built today; never from a URL fixed in the configuration, so multistore keeps working.
 - The shop is the one passed as `$shopId`. Without it, the shop of `ShopContext` (ADR 0024), or the default shop when there is no single shop in context (CLI, back office in "all shops" context). Code generating URLs for a given shop, such as a multistore feed, passes the shop instead of changing the context, as 0024 prefers parameters to global state.
 - On another backend, it is the public URL of the bucket or of the CDN in front of it, from the adapter's configuration.
+
+**Public storages only accept static types.** On the local disk, `files/.htaccess` and `img/.htaccess` (0027) refuse everything but a list of static types and add `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. A file served from a bucket or a CDN never reaches the web server, so these rules have to move to write time:
+
+- `write()`, `writeStream()`, `copy()` and `move()` of a public storage check the extension against the allow list of 0027, and throw `StorageOperationException` otherwise. Every write goes through PrestaShop, so this holds on every backend, the local disk included.
+- The `Content-Type` of the file is set from that list, not detected.
+- An object storage keeps `Content-Type` and `Content-Disposition` per object, but not `nosniff` or a CSP: the CDN in front of the bucket has to add them, which `storage.yml.dist` and the documentation say. An SVG written to a remote storage gets `Content-Disposition: attachment`: it is still displayed in an `<img>` tag, but opening it directly downloads it instead of running its scripts.
+
+**Private storages stay private.** On the local disk, `upload/`, `download/` and `var/modules/` are denied by the web server, and their files leave through a controller checking permissions (a paid order for a virtual product, for instance). On a bucket, only the bucket configuration protects them, and one public bucket with a prefix per storage would let anyone download a virtual product or a customer upload. Hence:
+
+- A storage that does not implement `PublicStorageInterface` must be on a backend that is not publicly readable, in practice a private bucket separate from the one of `images` and `modules_public`.
+- The core writes to these storages with the `private` visibility, whatever the default of the adapter. It is not enough on its own: a public bucket policy overrides the object ACLs, and some providers have no per-object ACL at all, hence the rule above.
 
 ### 2. Storages are named, one per location
 
@@ -171,7 +185,7 @@ This answers the open question of 0027:
 
 - `ModuleStorageProviderInterface` returns the interfaces of this ADR, not a dedicated one: the private storage of a module is `modules_private` scoped to `<module>/`, its public storage is `modules_public` scoped to `<module>/`, a `PublicStorageInterface`. A module cannot reach another module's folder from its own storages.
 - The method names of this ADR apply (`fileExists()`, `listFiles()`), replacing the provisional names of 0027 (`exists()`, `listContents()`). Nothing has shipped with those names.
-- The private storage adds the `localPath()` escape hatch defined in 0027, through a `ModulePrivateStorageInterface` extending `StorageInterface`. It is the only method that does not carry over to another backend.
+- The private storage adds the `localPath()` escape hatch defined in 0027, through a `ModulePrivateStorageInterface` extending `StorageInterface`. It is the only method that does not carry over to another backend. On a remote storage, the copy in the module cache is fetched again when `lastModified()` of the source is newer than the copy, so that every node picks up a certificate or a key the module replaced.
 - Modules do not write to the core storages (`images`, `uploads`, `downloads`), as 0027 already reserves those directories to the core.
 
 ### 5. The implementation uses League Flysystem
@@ -187,7 +201,7 @@ This answers the open question of 0027:
 
 Each storage uses the local adapter, rooted at the directory it uses today, resolved from the existing constants through container parameters (`prestashop.img_dir`, `prestashop.upload_dir`, `prestashop.download_dir`), so shops that override those constants keep working. Files and directories keep the 0644 / 0755 permissions PrestaShop has always used, rather than Flysystem's stricter defaults.
 
-Introducing the layer is therefore not a behavior change. The `_PS_*_DIR_` constants are not deprecated when the layer lands, only when their storage can be moved (section 8).
+Introducing the layer therefore keeps the files where they are; the differences on failure are handled area by area (section 8). The `_PS_*_DIR_` constants are not deprecated when the layer lands, only when their storage can be moved (section 8).
 
 ### 7. A shop configures its backend in one project file
 
@@ -195,10 +209,14 @@ The backend of a storage is an infrastructure decision, so it does not depend on
 
 - Each storage wraps a Flysystem filesystem service, `prestashop.filesystem.<name>`. The core defines them on the local disk.
 - **The core loads an optional project file, `app/config/storage.yml`**, after its own definitions, in the Symfony containers and in the legacy front-office container alike. This is a change in `AppKernel` and in `Adapter\ContainerBuilder::loadServicesFromConfig()`, which only loads `config/services/front/services_<env>.yml` today. The file holds plain service definitions redefining the `prestashop.filesystem.<name>` it wants to move, which both containers understand, so the override is written once.
-- The file is git-ignored and shipped as `storage.yml.dist`, with commented S3 and SFTP examples, following the `parameters.yml.dist` pattern. The upgrade tool must keep it, as it keeps `parameters.php`.
+- The file is git-ignored and shipped as `storage.yml.dist`, with commented examples using two buckets, a public one for `images` and `modules_public` and a private one for the other storages, with a comment saying why, following the `parameters.yml.dist` pattern. The upgrade tool must keep it, as it keeps `parameters.php`.
 - **Credentials come from environment variables**, read with `%env()%` in that file, never from the repository or the database.
 - **The containers are compiled and cached**: a change in `storage.yml` takes effect after a cache clear, as any change in the service configuration.
-- **Files are moved with a command**, `prestashop:storage:copy <storage> <target filesystem service>`, which copies a storage to the new backend before `storage.yml` points to it. It is how an existing shop moves its images to a bucket, and how a new backend gets the default files shipped in the data part of `img/`.
+- **Files are moved with a command**, `prestashop:storage:copy <storage> <target filesystem service>`, which copies a storage to the new backend before `storage.yml` points to it. It is how an existing shop moves its images to a bucket, and how a new backend gets the default files shipped in the data part of `img/`. The command never deletes the source files, so that reverting `storage.yml` is the rollback. A live shop keeps writing during the copy, so the documented procedure has two passes:
+  1. a first copy, with the shop open;
+  2. maintenance mode, `storage.yml` switched, cache cleared on every node;
+  3. a second pass, `--only-missing`, copying only the files missing or changed (size and last modification) since the first one;
+  4. maintenance mode off.
 
 A module can still redefine a filesystem service, as with any service, but it is not the documented way: disabling the module would silently move the shop back to the local disk.
 
@@ -210,7 +228,9 @@ The abstraction lands first, with no consumer, so that it can be reviewed on its
 2. Entity image uploaders (category, manufacturer, supplier, employee, profile).
 3. Attachments, virtual product downloads and product customization uploads.
 
-The abstraction and areas 1 to 3 are carried by Mintfull Agency, on `develop` (9.3.x), one pull request per area. Each migration PR carries its own tests. On the local disk, the storage does exactly what the native calls did, so these areas are plain refactoring, with no feature flag: keeping both code paths would double the maintenance and the tests for no behavior change.
+The work is carried on `develop` (9.3.x): the abstraction, with its contract test suite, by @adrianllopis in PrestaShop#43255, and areas 1 to 3 by Mintfull Agency, one pull request per area. Each migration PR carries its own tests.
+
+On the local disk, the storage behaves like the native calls when the operation succeeds. On failure it throws where they returned `false`, creates missing parent directories, ignores the deletion of a missing file and refuses `../`, and existing code decides things from those `false` (`ProductDownload::deleteFile()` keeps the database row when the file cannot be deleted) or silences them with `@` (`Attachment`). Each migration PR therefore reviews every call site checking a `false` or using `@`, decides whether it catches `StorageException` to keep the current behavior, and lists the behavior changes in its description. There is no feature flag on these areas: keeping both code paths would double the maintenance and the tests for changes that are reviewed one by one.
 
 **Product images and URL generation are not decided by this ADR.** They are the reason for the whole effort, and the place where the abstraction is most at risk:
 
@@ -257,6 +277,8 @@ They will be settled by an amendment of this ADR once areas 1 to 3 have shown th
 - **Friendly image URLs do not follow the images to another backend.** Product and category images are served through rewrite rules generated by `Tools::generateHtaccess()` towards `img/p/` and `img/c/`, which only work on the local disk. With `images` on a bucket, `Link` would return `publicUrl()` instead, unless the CDN in front of the bucket rewrites the same URLs. This is left to the amendment on product images and URLs.
 - A new optional project file, `app/config/storage.yml`, has to be documented, kept out of the repository and preserved by the upgrade tool. It is written with Flysystem services, so a future change of library would be a breaking change for the shops using it.
 - Modules and custom code that keep using `_PS_*_DIR_` and native calls will not see files stored in another backend. Until the core consumers are migrated and the practice is documented, mixed setups are possible; this is the main risk of the whole effort.
+- **Files in a remote storage leave the host backups**, and the backup of the upgrade tool: a restored backup points to files it does not contain. Backing up a remote storage becomes the operator's job; `storage.yml.dist` recommends bucket versioning or replication.
+- **A cloned environment must point to another bucket.** Cloning a shop to staging copies `storage.yml`, and the staging shop would then write and delete in the production bucket. The documentation says so.
 - Object storage has no atomic rename, no real directories and a per-call latency. Code written against the storage must stop assuming otherwise, which is precisely what the migration PRs have to review area by area.
 
 ## Open questions
