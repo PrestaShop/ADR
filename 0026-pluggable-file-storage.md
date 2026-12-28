@@ -100,15 +100,18 @@ Behavior, identical on every backend:
 | `read()`, `readStream()`, `fileSize()`, `mimeType()`, `lastModified()`, `copy()` or `move()` on a missing file | `StorageFileNotFoundException` |
 | `write()` or `writeStream()` on an existing file | The file is replaced; missing parent directories are created |
 | `copy()` or `move()` to an existing destination | The destination is replaced |
+| `copy()` or `move()` | The destination is written again, with the metadata of its own path (`Content-Type`, `Content-Disposition`); the metadata of the source is never carried over, as a native object copy would |
 | `delete()` on a missing file, `deleteDirectory()` on a missing directory | Nothing: deleting is idempotent |
-| `createDirectory()` on a backend without real directories (object storage) | Nothing, and `directoryExists()` is true as soon as the directory holds a file |
+| `deleteDirectory()` on the root of the storage (`''`, `/`, `./`) | `StorageOperationException`: a storage is never emptied in one call |
+| `createDirectory()` on a backend without real directories (object storage) | No visible effect: the adapter may write a directory marker, which `listFiles()` never returns, and `directoryExists()` is true as soon as the directory holds a file |
 | `mimeType()` | Derived from the extension, from the same table on every backend, never detected from the content |
 | `listFiles()` | The paths of the files only, relative to the storage root, in no guaranteed order, read lazily so that a bucket holding many objects is never listed in memory at once |
+| `listFiles()` reaching a symbolic link | `StorageOperationException`: a link is never skipped silently, so a copy cannot leave files out without saying so |
 | Any other failure (permissions, network, quota) | `StorageOperationException` |
 
 Both exceptions extend `StorageException`, so a caller can catch every storage failure at once.
 
-**The table is enforced by a contract test suite**, one test per row, run against the local and in-memory adapters and, in the CI, against an S3-compatible server (MinIO in a service container), skipped when it is not available. Adapters differ precisely on these edge cases (directories, MIME types, errors), and Flysystem raises the same `UnableToReadFile` for a missing file and for a permission or network failure, so the wrapper has to tell them apart. The suite lands with the abstraction, and catches a regression brought by a Flysystem update too.
+**The table is enforced by a contract test suite**, one test per row, run against the local and in-memory adapters and, in the CI, against an S3-compatible server in a service container (`adobe/s3mock`), skipped when it is not available. Adapters differ precisely on these edge cases (directories, MIME types, errors), and Flysystem raises the same `UnableToReadFile` for a missing file and for a permission or network failure, so the wrapper has to tell them apart. The suite lands with the abstraction, and catches a regression brought by a Flysystem update too.
 
 **`publicUrl()` returns the URL the file is served at:**
 
@@ -116,7 +119,7 @@ Both exceptions extend `StorageException`, so a caller can catch every storage f
 - The shop is the one passed as `$shopId`. Without it, the shop of `ShopContext` (ADR 0024), or the default shop when there is no single shop in context (CLI, back office in "all shops" context). Code generating URLs for a given shop, such as a multistore feed, passes the shop instead of changing the context, as 0024 prefers parameters to global state.
 - On another backend, it is the public URL of the bucket or of the CDN in front of it, from the adapter's configuration.
 
-**Public storages only accept static types.** On the local disk, `files/.htaccess` and `img/.htaccess` (0027) refuse everything but a list of static types and add `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. A file served from a bucket or a CDN never reaches the web server, so these rules have to move to write time:
+**Public storages only accept static types.** On the local disk, `files/.htaccess` and `img/.htaccess` (0027) refuse everything but a list of static types and add `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`. `files/.htaccess` lands with the abstraction, since `modules_public` points to `files/modules/` from the start. A file served from a bucket or a CDN never reaches the web server, so these rules have to move to write time:
 
 - `write()`, `writeStream()`, `copy()` and `move()` of a public storage check the extension against the allow list of 0027, and throw `StorageOperationException` otherwise. Every write goes through PrestaShop, so this holds on every backend, the local disk included.
 - The `Content-Type` of the file is set from that list, not detected.
@@ -125,7 +128,7 @@ Both exceptions extend `StorageException`, so a caller can catch every storage f
 **Private storages stay private.** On the local disk, `upload/`, `download/` and `var/modules/` are denied by the web server, and their files leave through a controller checking permissions (a paid order for a virtual product, for instance). On a bucket, only the bucket configuration protects them, and one public bucket with a prefix per storage would let anyone download a virtual product or a customer upload. Hence:
 
 - A storage that does not implement `PublicStorageInterface` must be on a backend that is not publicly readable, in practice a private bucket separate from the one of `images` and `modules_public`.
-- The core writes to these storages with the `private` visibility, whatever the default of the adapter. It is not enough on its own: a public bucket policy overrides the object ACLs, and some providers have no per-object ACL at all, hence the rule above.
+- The storages do not force a visibility on write. On the local disk it would change the permissions of every file written, failing on a file owned by another user (an FTP upload); on S3 it would send an ACL with every write, refused by buckets with ACLs disabled (`BucketOwnerEnforced`, the AWS default for new buckets). What a bucket serves is decided by the bucket and by the filesystem configuration: the S3 adapter writes private objects by default, and `storage.yml.dist` shows `BucketOwnerEnforcedVisibilityConverter` for buckets without ACLs. Object ACLs are not a protection anyway, as a public bucket policy overrides them, hence the rule above.
 
 ### 2. Storages are named, one per location
 
@@ -192,14 +195,15 @@ This answers the open question of 0027:
 
 `league/flysystem` is added as a core dependency, with its local adapter (`league/flysystem-local`). Flysystem is the de facto standard file storage abstraction in PHP, actively maintained, MIT licensed, with first-party adapters for S3-compatible storage, Azure, GCS, SFTP, FTP, WebDAV, in-memory and read-only.
 
-- Only the **local adapter** is a core dependency. Other adapters are installed per project (`composer require league/flysystem-async-aws-s3`) and listed under `suggest`. The core must not carry the AWS SDK for the vast majority of shops that stay on the local disk.
+- Only the **local adapter** is a core dependency. **The other adapters are shipped by the modules that need them**, in their own versioned `vendor/`: a module providing S3 storage requires `league/flysystem-async-aws-s3` itself. The core does not carry the dependencies of backends most shops never use, and an adapter shipped by a module survives core upgrades, which replace the core `vendor/` and would remove an adapter added to it by hand.
+- The core loads the Composer autoloader of every installed module, active or not (`AppKernel`, `Adapter\ContainerBuilder`), in both containers, so `storage.yml` can reference an adapter class shipped by a module, and disabling the module does not break the container. Uninstalling it would: a module providing an adapter refuses to be uninstalled while a storage uses it.
 - `league/flysystem-memory` is a dev dependency, so file-handling code becomes unit-testable without touching the disk.
 - The core depends on Flysystem only in `PrestaShopBundle\Storage`; `Core\Storage` stays library-agnostic.
 - **The storages are defined once, as plain services**, in a file loaded by the Symfony containers and by the legacy front-office container alike. `ContainerFinder` returns the legacy container in the front office, so a storage defined in one container only would break there. The Flysystem bundle is not used: its `flysystem.storages` configuration is read by the bundle, which the legacy front-office container does not load, so every storage would have to be declared twice.
 
 ### 6. Defaults preserve current behavior
 
-Each storage uses the local adapter, rooted at the directory it uses today, resolved from the existing constants through container parameters (`prestashop.img_dir`, `prestashop.upload_dir`, `prestashop.download_dir`), so shops that override those constants keep working. Files and directories keep the 0644 / 0755 permissions PrestaShop has always used, rather than Flysystem's stricter defaults.
+Each storage uses the local adapter, rooted at the directory it uses today, resolved from the existing constants through container parameters (`prestashop.img_dir`, `prestashop.upload_dir`, `prestashop.download_dir`), so shops that override those constants keep working. Files keep the permissions PHP's native functions give them today (umask) and directories are created 0755: the storages never change the permissions of an existing file.
 
 Introducing the layer therefore keeps the files where they are; the differences on failure are handled area by area (section 8). The `_PS_*_DIR_` constants are not deprecated when the layer lands, only when their storage can be moved (section 8).
 
@@ -212,13 +216,14 @@ The backend of a storage is an infrastructure decision, so it does not depend on
 - The file is git-ignored and shipped as `storage.yml.dist`, with commented examples using two buckets, a public one for `images` and `modules_public` and a private one for the other storages, with a comment saying why, following the `parameters.yml.dist` pattern. The upgrade tool must keep it, as it keeps `parameters.php`.
 - **Credentials come from environment variables**, read with `%env()%` in that file, never from the repository or the database.
 - **The containers are compiled and cached**: a change in `storage.yml` takes effect after a cache clear, as any change in the service configuration.
-- **Files are moved with a command**, `prestashop:storage:copy <storage> <target filesystem service>`, which copies a storage to the new backend before `storage.yml` points to it. It is how an existing shop moves its images to a bucket, and how a new backend gets the default files shipped in the data part of `img/`. The command never deletes the source files, so that reverting `storage.yml` is the rollback. A live shop keeps writing during the copy, so the documented procedure has two passes:
+- **Files are moved with a command**, `prestashop:storage:copy <storage> <target filesystem service>`, which copies a storage to the new backend before `storage.yml` points to it. It is how an existing shop moves its images to a bucket, and how a new backend gets the default files shipped in the data part of `img/`. The command never deletes the source files, and refuses a target the storage already uses. A live shop keeps writing during the copy, so the documented procedure has two passes, both before the switch:
   1. a first copy, with the shop open;
-  2. maintenance mode, `storage.yml` switched, cache cleared on every node;
-  3. a second pass, `--only-missing`, copying only the files missing or changed (size and last modification) since the first one;
+  2. maintenance mode, then a second pass, `--only-missing`, copying only the files missing or changed (size and last modification) since the first one;
+  3. `storage.yml` switched, cache cleared on every node;
   4. maintenance mode off.
+- **Reverting `storage.yml` is not a rollback on its own**: the files written to the bucket after the switch would be lost. The documented rollback copies the storage back to a local filesystem with the same command and the same two passes, then reverts `storage.yml`.
 
-A module can still redefine a filesystem service, as with any service, but it is not the documented way: disabling the module would silently move the shop back to the local disk.
+A module provides the adapter, not the configuration. It can still redefine a filesystem service, as with any service, but it is not the documented way: disabling the module would silently move the shop back to the local disk.
 
 ### 8. Consumers are migrated incrementally
 
@@ -263,13 +268,14 @@ They will be settled by an amendment of this ADR once areas 1 to 3 have shown th
 - **Selecting the driver from the back office.** It would store credentials in the database, which ends up in dumps and backups, and the container is compiled before the database is available in several flows (installation, CLI, legacy front office).
 - **Configuring the backend from a module only** (previous version of this proposal). An infrastructure decision would depend on a module being installed and active, and would be written twice, once per container.
 - **`league/flysystem-bundle` and its `flysystem.storages` configuration** (previous version of this proposal). The legacy front-office container does not load bundles, so every storage, and every override, had to be declared twice.
-- **Shipping every adapter in the core**, for the weight reason above.
+- **Shipping the object storage adapters in the core**, even the S3 one alone. It protects them from core upgrades, but the core would carry dependencies most shops never use and choose adapters on behalf of every backend; a module shipping its adapter in its own `vendor/` gets the same protection (section 5).
 - **A static accessor for legacy code** (`Storage::get('images')`). It adds a global entry point, while `ContainerFinder` already does the job.
 - **A feature flag on every migrated area** (previous version of this proposal). On the local disk most areas do not change behavior, and both code paths would have to be maintained and tested.
 
 ## Consequences
 
 - A new core dependency (`league/flysystem` and its local adapter), pinned to a version supporting the minimum PHP version of the branch.
+- **Moving a storage off the local disk requires a module shipping the adapter.** Such a module must not be uninstalled while a storage uses it.
 - PrestaShop becomes able to run several instances against shared object storage, with no file system mounted between them, for the directories that have a storage.
 - The module storages of 0027 can move to another backend with no change in the modules, except where they use `localPath()`.
 - Code handling files becomes unit-testable with the in-memory adapter.
