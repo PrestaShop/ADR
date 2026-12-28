@@ -76,4 +76,4 @@ To learn more about ADRs, read [this article][adr].
 [0024]: https://github.com/PrestaShop/ADR/pull/36
 [0025]: https://github.com/PrestaShop/ADR/pull/37
 [0027]: 0027-module-storage-folders.md
-[0029]: 0029-module-dependencies-shared-with-the-core.md
+[0029]: https://github.com/PrestaShop/ADR/pull/52
